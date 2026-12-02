@@ -322,7 +322,10 @@ const words = x => x.replace(/&/g, ' and ').replace(/[^\p{L}\p{N}]+/gu, ' ').tri
 const NEUTRAL = /\b(feat|ft|featuring|with|remaster\w*|mono|stereo|explicit|clean|album version|single version|original version|lp version|from)\b/;
 const cleanTitle = x => {
   const f = fold(x);
-  const n = f.replace(/\s*[(\[]([^)\]]*)[)\]]/g, (m, inner) => NEUTRAL.test(inner) ? ' ' : m)
+  const n = f.replace(/\s*[(\[]([^)\]]*)[)\]]/g, (m, inner) => {
+      const rest = inner.replace(/\b(feat|ft|featuring|with)\b.*$/, '').replace(/[\s\-,]+$/, '');
+      return !words(rest) || NEUTRAL.test(rest) ? ' ' : ' (' + rest + ')';
+    })
     .replace(/\s+-\s+(.*)$/, (m, tail) => NEUTRAL.test(tail) ? '' : m);
   return words(n) || words(f);
 };
