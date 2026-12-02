@@ -315,16 +315,21 @@ function jsonp(url, ms = 12000) {
     document.head.appendChild(el);
   });
 }
-const norm = x => {
-  const raw = String(x || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase();
-  const n = raw.replace(/\s*[(\[][^)\]]*[)\]]/g, ' ')                                     // (feat. X), [Remastered]
-    .replace(/\s+-\s+.*\b(remaster\w*|version|edit|mix|live|mono|stereo|single|radio|acoustic)\b.*$/, '')
-    .replace(/\s(feat|ft|featuring)\.?\s.*$/, '')
-    .replace(/&/g, ' and ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-  return n || raw.replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const fold = x => String(x || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase();
+const words = x => x.replace(/&/g, ' and ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+// Tags that don't change the recording's length much: dropped when comparing titles.
+// Live, remix, acoustic, demo etc. are kept, so "Halo" never matches "Halo (Live)".
+const NEUTRAL = /\b(feat|ft|featuring|with|remaster\w*|mono|stereo|explicit|clean|album version|single version|original version|lp version|from)\b/;
+const cleanTitle = x => {
+  const f = fold(x);
+  const n = f.replace(/\s*[(\[]([^)\]]*)[)\]]/g, (m, inner) => NEUTRAL.test(inner) ? ' ' : m)
+    .replace(/\s+-\s+(.*)$/, (m, tail) => NEUTRAL.test(tail) ? '' : m);
+  return words(n) || words(f);
 };
-const artistOk = (want, got) => { const a = norm(want), b = norm(got); return !!a && !!b && (a === b || a.includes(b) || b.includes(a)); };
-const titleScore = (want, got) => { const a = norm(want), b = norm(got); return !a || !b ? 0 : a === b ? 2 : (a.startsWith(b + ' ') || b.startsWith(a + ' ')) ? 1 : 0; };
+const norm = x => { const f = fold(x); return words(f.replace(/\s(feat|ft|featuring)\.?\s.*$/, '')) || words(f); };
+const artistOk = (want, got) => { const a = norm(want), b = norm(got); if (!a || !b) return false; const A = ` ${a} `, B = ` ${b} `; return A.includes(B) || B.includes(A); };
+// 2 = same title exactly, 1 = same once remaster/feat./version tags are dropped, 0 = different.
+const titleScore = (want, got) => { const a = words(fold(want)), b = words(fold(got)); return !a || !b ? 0 : a === b ? 2 : cleanTitle(want) === cleanTitle(got) ? 1 : 0; };
 // Median length of the best-matching candidates (so a stray live or extended version doesn't win).
 function pickLen(cands, artist, track) {
   let best = 0, ms = [];
