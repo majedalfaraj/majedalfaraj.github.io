@@ -93,14 +93,15 @@
 <main>
   <section class="panel">
     <div class="form">
-      <div><label for="user">Last.fm username</label><input id="user" placeholder="e.g. rj" autocomplete="off"></div>
+      <div><label for="src">Listens from</label><select id="src"><option value="lastfm">Last.fm</option><option value="lb">ListenBrainz (free)</option></select></div>
+      <div><label for="user" id="userLabel">Last.fm username</label><input id="user" placeholder="e.g. rj" autocomplete="off"></div>
       <div><label for="from">From</label><input id="from" type="date"></div>
       <div><label for="to">To</label><input id="to" type="date"></div>
-      <div><label for="key">API key <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">(get one)</a></label><input id="key" type="password" placeholder="32-char API key" autocomplete="off"></div>
+      <div id="keyWrap"><label for="key">API key <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">(get one)</a></label><input id="key" type="password" placeholder="32-char API key" autocomplete="off"></div>
       <div><button id="go" class="primary">Generate stats</button></div>
     </div>
     <div class="presets" id="presets"></div>
-    <label class="check"><input type="checkbox" id="lookup" checked> Look up real track lengths (slower first time, cached after). Off = assume <input id="fallbackSec" type="number" value="210" min="30" style="width:70px;padding:2px 6px"> s per track.</label>
+    <label class="check"><input type="checkbox" id="lookup" checked> Look up real track lengths from Deezer, iTunes and MusicBrainz (slower first time, cached after). Off = assume <input id="fallbackSec" type="number" value="210" min="30" style="width:70px;padding:2px 6px"> s per track.</label>
     <div id="status" class="small"></div>
     <div class="bar hidden" id="barWrap"><div id="bar"></div></div>
   </section>
@@ -155,16 +156,32 @@
 'use strict';
 const API = 'https://ws.audioscrobbler.com/2.0/';
 const $ = id => document.getElementById(id);
-const LS = { key: 'lfm_apikey', user: 'lfm_user', dur: 'lfm_durcache_v1' };
+const LS = { key: 'lfm_apikey', user: 'lfm_user', lbUser: 'lb_user', src: 'stats_src', dur: 'lfm_durcache_v2', durOld: 'lfm_durcache_v1' };
 const PALETTE = ['#e4405f','#4cc9f0','#f9c74f','#90be6d','#b388ff','#f8961e','#43aa8b','#ff70a6','#577590','#e9ff70',
                  '#ff9770','#70d6ff','#c77dff','#8ac926','#ffca3a','#1982c4','#ff595e','#6a4c93','#00f5d4','#f15bb5'];
 
 // ---------- persistence ----------
 $('key').value = localStorage.getItem(LS.key) || '';
-$('user').value = localStorage.getItem(LS.user) || '';
+$('src').value = localStorage.getItem(LS.src) === 'lb' ? 'lb' : 'lastfm';
+const isLB = () => $('src').value === 'lb';
+function syncSource() {
+  $('keyWrap').classList.toggle('hidden', isLB());
+  $('userLabel').textContent = isLB() ? 'ListenBrainz username' : 'Last.fm username';
+  $('user').value = localStorage.getItem(isLB() ? LS.lbUser : LS.user) || '';
+}
+$('src').onchange = () => { localStorage.setItem(LS.src, $('src').value); syncSource(); };
+syncSource();
 let durCache = {};
-try { durCache = JSON.parse(localStorage.getItem(LS.dur) || '{}'); } catch { durCache = {}; }
+try { durCache = JSON.parse(localStorage.getItem(LS.dur) || 'null'); } catch { durCache = null; }
+if (!durCache) {
+  // Carry over known lengths from the old Last.fm cache, but drop its "unknown" (0) entries
+  // so the new sources get a chance at them.
+  durCache = {};
+  try { for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem(LS.durOld) || '{}'))) if (v > 0) durCache[k] = v; } catch {}
+  try { localStorage.removeItem(LS.durOld); } catch {}
+}
 const saveDurCache = () => { try { localStorage.setItem(LS.dur, JSON.stringify(durCache)); } catch (e) { console.warn('cache full', e); } };
+saveDurCache();
 
 // ---------- dates ----------
 const pad = n => String(n).padStart(2, '0');
@@ -242,21 +259,158 @@ async function fetchScrobbles(user, from, to, progress) {
             .sort((a, b) => a.ts - b.ts);
 }
 
+// ListenBrainz: free, no key. Pages backwards from `to` with max_ts (it won't take
+// min_ts and max_ts together) until it passes `from`.
+async function fetchListensLB(user, from, to, progress) {
+  const out = [];
+  let max = to + 1;
+  for (;;) {
+    const url = `https://api.listenbrainz.org/1/user/${encodeURIComponent(user)}/listens?count=1000&max_ts=${max}`;
+    let res, j;
+    for (let i = 0; ; i++) {
+      try { res = await fetch(url); } catch (e) { if (i >= 4) throw e; await sleep(1000 * 2 ** i); continue; }
+      if (res.status === 429 || res.status >= 500) { if (i >= 5) break; await sleep(1500 * 2 ** i); continue; }
+      break;
+    }
+    if (res.status === 404) { const err = new Error(`ListenBrainz user "${user}" not found`); err.code = 'lb404'; throw err; }
+    if (!res.ok) throw new Error('ListenBrainz error ' + res.status);
+    j = await res.json();
+    const ls = (j.payload && j.payload.listens) || [];
+    let oldest = max;
+    for (const l of ls) {
+      oldest = Math.min(oldest, l.listened_at);
+      if (l.listened_at < from || l.listened_at > to) continue;
+      const m = l.track_metadata || {}, info = m.additional_info || {};
+      const s = { artist: m.artist_name || 'Unknown', track: m.track_name || 'Unknown', album: m.release_name || '', ts: +l.listened_at };
+      const ms = +info.duration_ms || (+info.duration ? info.duration * 1000 : 0);
+      if (ms > 0) { const k = tkey(s.artist, s.track); if (!(durCache[k] > 0)) durCache[k] = ms; }
+      out.push(s);
+    }
+    progress(out.length, Math.min(1, (to - oldest) / Math.max(1, to - from)), oldest);
+    if (!ls.length || oldest < from || oldest >= max) break;
+    max = oldest;
+  }
+  saveDurCache();
+  const seen = new Set();
+  return out.filter(s => { const k = s.ts + '|' + s.artist + '|' + s.track; if (seen.has(k)) return false; seen.add(k); return true; })
+            .sort((a, b) => a.ts - b.ts);
+}
+
+// ---------- track lengths from free sources ----------
+// Last.fm's track.getInfo now needs a Pro key, so lengths come from Deezer (fast),
+// then MusicBrainz and iTunes (slower, rate-limited) for whatever Deezer misses.
+// A result only counts when the artist and title match what was scrobbled.
 const tkey = (a, t) => (a + '\u0001' + t).toLowerCase();
+function gate(gapMs) { let next = 0; return async () => { const now = Date.now(), t = Math.max(now, next); next = t + gapMs; if (t > now) await sleep(t - now); }; }
+const dzGate = gate(120), mbGate = gate(1100), itGate = gate(3100);
+let jsonpN = 0;
+// Deezer's API has no CORS headers, but it supports JSONP.
+function jsonp(url, ms = 12000) {
+  return new Promise((resolve, reject) => {
+    const cb = '__dz' + (++jsonpN), el = document.createElement('script');
+    const t = setTimeout(() => { window[cb] = () => { delete window[cb]; }; el.remove(); reject(new Error('timeout')); }, ms);
+    window[cb] = d => { clearTimeout(t); delete window[cb]; el.remove(); resolve(d); };
+    el.onerror = () => { clearTimeout(t); delete window[cb]; el.remove(); reject(new Error('Deezer unreachable')); };
+    el.src = url + '&output=jsonp&callback=' + cb;
+    document.head.appendChild(el);
+  });
+}
+const fold = x => String(x || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase();
+const words = x => x.replace(/&/g, ' and ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+// Tags that don't change the recording's length much: dropped when comparing titles.
+// Live, remix, acoustic, demo etc. are kept, so "Halo" never matches "Halo (Live)".
+const NEUTRAL = /\b(feat|ft|featuring|with|remaster\w*|mono|stereo|explicit|clean|album version|single version|original version|lp version|from)\b/;
+const cleanTitle = x => {
+  const f = fold(x);
+  const n = f.replace(/\s*[(\[]([^)\]]*)[)\]]/g, (m, inner) => {
+      const rest = inner.replace(/\b(feat|ft|featuring|with)\b.*$/, '').replace(/[\s\-,]+$/, '');
+      return !words(rest) || NEUTRAL.test(rest) ? ' ' : ' (' + rest + ')';
+    })
+    .replace(/\s+-\s+(.*)$/, (m, tail) => NEUTRAL.test(tail) ? '' : m);
+  return words(n) || words(f);
+};
+const norm = x => { const f = fold(x); return words(f.replace(/\s(feat|ft|featuring)\.?\s.*$/, '')) || words(f); };
+const artistOk = (want, got) => { const a = norm(want), b = norm(got); if (!a || !b) return false; const A = ` ${a} `, B = ` ${b} `; return A.includes(B) || B.includes(A); };
+// 2 = same title exactly, 1 = same once remaster/feat./version tags are dropped, 0 = different.
+const titleScore = (want, got) => { const a = words(fold(want)), b = words(fold(got)); return !a || !b ? 0 : a === b ? 2 : cleanTitle(want) === cleanTitle(got) ? 1 : 0; };
+// Median length of the best-matching candidates (so a stray live or extended version doesn't win).
+function pickLen(cands, artist, track) {
+  let best = 0, ms = [];
+  for (const c of cands) {
+    if (!(c.ms > 0) || !artistOk(artist, c.artist)) continue;
+    const sc = titleScore(track, c.title);
+    if (sc > best) { best = sc; ms = [c.ms]; } else if (sc && sc === best) ms.push(c.ms);
+  }
+  if (!ms.length) return 0;
+  ms.sort((a, b) => a - b);
+  return ms[Math.floor((ms.length - 1) / 2)];
+}
+const unq = v => String(v).replace(/"/g, '');
+async function lenDeezer(artist, track) {
+  for (const q of [`artist:"${unq(artist)}" track:"${unq(track)}"`, `${artist} ${track}`]) {
+    let j;
+    for (let i = 0; i < 4; i++) {
+      await dzGate();
+      j = await jsonp('https://api.deezer.com/search?limit=15&q=' + encodeURIComponent(q));
+      if (j && j.error && j.error.code === 4) { await sleep(2500 * (i + 1)); continue; } // quota: back off
+      break;
+    }
+    if (j && j.error) throw new Error('Deezer: ' + (j.error.message || j.error.type));
+    const ms = pickLen(((j && j.data) || []).map(t => ({ artist: t.artist && t.artist.name, title: t.title, ms: t.duration * 1000 })), artist, track);
+    if (ms) return ms;
+  }
+  return 0;
+}
+const luc = v => String(v).replace(/([+\-&|!(){}\[\]^"~*?:\\\/])/g, '\\$1');
+async function lenMB(artist, track) {
+  let r;
+  for (let i = 0; i < 3; i++) {
+    await mbGate();
+    r = await fetch('https://musicbrainz.org/ws/2/recording?fmt=json&limit=15&query=' + encodeURIComponent(`recording:"${luc(track)}" AND artist:"${luc(artist)}"`));
+    if (r.status === 503 || r.status === 429) { await sleep(2000 * (i + 1)); continue; }
+    break;
+  }
+  if (!r.ok) throw new Error('MusicBrainz ' + r.status);
+  const j = await r.json();
+  return pickLen((j.recordings || []).map(x => ({ artist: (x['artist-credit'] || []).map(a => a.name + (a.joinphrase || '')).join(''), title: x.title, ms: x.length })), artist, track);
+}
+let itunesPausedUntil = 0;
+async function lenItunes(artist, track) {
+  if (Date.now() < itunesPausedUntil) throw new Error('iTunes paused');
+  await itGate();
+  const r = await fetch('https://itunes.apple.com/search?entity=song&limit=15&term=' + encodeURIComponent(artist + ' ' + track));
+  if (!r.ok) { itunesPausedUntil = Date.now() + 60000; throw new Error('iTunes ' + r.status); } // rate limited (403)
+  const j = await r.json();
+  return pickLen((j.results || []).map(t => ({ artist: t.artistName, title: t.trackName, ms: t.trackTimeMillis })), artist, track);
+}
+
 // Look up lengths for tracks not yet cached, most-played first, so the
 // tracks that matter most for the totals get exact lengths soonest.
+// A track is cached as 0 ("no source has it") only if every source answered;
+// if one errored it stays uncached and is retried next run.
 async function fetchDurations(todo, isCancelled, onTick) {
   let sinceSave = 0, done = 0;
-  await pool(todo, 8, async ([artist, track]) => {
+  const save = () => { if (++sinceSave >= 25) { saveDurCache(); sinceSave = 0; } };
+  const tick = () => onTick(++done);
+  const misses = [];
+  await pool(todo, 6, async item => {
     if (isCancelled()) return;
-    let ms = 0;
-    try {
-      const j = await call({ method: 'track.getInfo', artist, track, autocorrect: 1 }, 3);
-      ms = +(j && j.track && j.track.duration) || 0;
-    } catch (e) { if (e.code === 10 || e.code === 26) throw e; /* bad key: abort */ ms = 0; }
-    durCache[tkey(artist, track)] = ms; // 0 = unknown, cached so we don't re-ask
-    if (++sinceSave >= 25) { saveDurCache(); sinceSave = 0; }
-  }, d => { done = d; onTick(d); });
+    const [artist, track] = item;
+    let ms = 0, failed = false;
+    try { ms = await lenDeezer(artist, track); } catch { failed = true; }
+    if (ms) { durCache[tkey(artist, track)] = ms; save(); tick(); }
+    else misses.push({ artist, track, failed });
+  });
+  await pool(misses, 2, async m => {
+    if (isCancelled()) return;
+    let ms = 0, failed = m.failed;
+    for (const src of [lenMB, lenItunes]) {
+      try { ms = await src(m.artist, m.track); } catch { failed = true; }
+      if (ms) break;
+    }
+    if (ms || !failed) { durCache[tkey(m.artist, m.track)] = ms; save(); }
+    tick();
+  });
   saveDurCache();
   return done;
 }
@@ -270,7 +424,7 @@ function applyDurations() {
   for (const s of S.scrobbles) {
     const k = tkey(s.artist, s.track), ms = lookup ? durCache[k] : 0;
     if (ms > 0) { s.sec = ms / 1000; s.est = false; }
-    else { s.sec = S.avgSec; s.est = true; S.estimated++; if (lookup && !(k in durCache)) S.pending++; }
+    else { s.sec = S.avgSec; s.est = true; S.estimated++; if (lookup && !S.lookupDone && !(k in durCache)) S.pending++; }
   }
 }
 
@@ -289,23 +443,26 @@ function status(msg, frac) {
 }
 
 async function run() {
-  const user = $('user').value.trim(), key = $('key').value.trim();
-  if (!user || !key) return status('<span class="err">Enter a username and an API key.</span>');
+  const lb = isLB(), user = $('user').value.trim(), key = $('key').value.trim();
+  if (!user || (!lb && !key)) return status(`<span class="err">Enter a username${lb ? '' : ' and an API key'}.</span>`);
   const fromD = new Date($('from').value + 'T00:00:00'), toD = new Date($('to').value + 'T23:59:59');
   if (isNaN(fromD) || isNaN(toD) || fromD > toD) return status('<span class="err">Pick a valid date range.</span>');
-  localStorage.setItem(LS.key, key); localStorage.setItem(LS.user, user);
+  localStorage.setItem(lb ? LS.lbUser : LS.user, user); if (!lb) localStorage.setItem(LS.key, key);
   $('go').disabled = true;
   runId++;
   try {
     const from = Math.floor(fromD / 1000), to = Math.floor(toD / 1000);
-    const scrobbles = await fetchScrobbles(user, from, to, (p, tp, total) =>
-      status(`Fetching scrobbles… page ${p} / ${tp} (${total.toLocaleString()} scrobbles)`, p / tp));
+    const scrobbles = lb
+      ? await fetchListensLB(user, from, to, (n, frac, oldest) =>
+          status(`Fetching listens from ListenBrainz… ${n.toLocaleString()} so far (back to ${new Date(oldest * 1000).toLocaleDateString()})`, frac))
+      : await fetchScrobbles(user, from, to, (p, tp, total) =>
+          status(`Fetching scrobbles… page ${p} / ${tp} (${total.toLocaleString()} scrobbles)`, p / tp));
     if (!scrobbles.length) { status('No scrobbles in that range.'); $('results').classList.add('hidden'); return; }
 
     const uniq = new Map(), plays = new Map();
     for (const s of scrobbles) { const k = tkey(s.artist, s.track); uniq.set(k, [s.artist, s.track]); plays.set(k, (plays.get(k) || 0) + 1); }
     const lookup = $('lookup').checked;
-    S = { scrobbles, from: fromD, to: toD, user, uniq, uniqTracks: uniq.size, lookup, fallbackSec: Math.max(30, +$('fallbackSec').value || 210) };
+    S = { scrobbles, from: fromD, to: toD, user, source: lb ? 'lb' : 'lastfm', lookupDone: false, uniq, uniqTracks: uniq.size, lookup, fallbackSec: Math.max(30, +$('fallbackSec').value || 210) };
     applyDurations();
     render();
     const doneMsg = () => `Done. ${scrobbles.length.toLocaleString()} scrobbles from ${uniq.size.toLocaleString()} unique tracks.`;
@@ -323,12 +480,15 @@ async function run() {
       status(`Showing results. Refining track lengths in the background: ${d.toLocaleString()} / ${todo.length.toLocaleString()} new tracks (${exact.toFixed(0)}% of plays exact so far). Lengths are saved, so next time is instant.`, d / todo.length);
     });
     if (cancelled()) return;
+    S.lookupDone = true;
     applyDurations(); render();
     status(doneMsg());
   } catch (e) {
     console.error(e);
+    if (e.code === 33) lfmProBlocked = true;
     status(`<span class="err">Error: ${esc(e.message || String(e))}${e.code === 10 ? ' (check your API key)' : e.code === 6 ? ' (user not found?)' : ''}</span>` +
-      (e instanceof TypeError ? '<br>The browser could not reach ws.audioscrobbler.com. If this page is open inside an app preview, download it and open it in Chrome, Safari or Firefox. If it already is, try turning off ad or tracker blockers for this page.' : ''));
+      (e.code === 33 ? '<br>Since December 1, 2026, Last.fm only answers API keys whose owner has <a href="https://www.last.fm/pro" target="_blank" rel="noopener">Last.fm Pro</a>. Without Pro, switch <b>Listens from</b> to ListenBrainz: it is free, needs no key, and can <a href="https://listenbrainz.org/settings/import/" target="_blank" rel="noopener">import your Last.fm history</a>.' : '') +
+      (e instanceof TypeError ? '<br>The browser could not reach ' + (lb ? 'ListenBrainz' : 'ws.audioscrobbler.com') + '. If this page is open inside an app preview, download it and open it in Chrome, Safari or Firefox. If it already is, try turning off ad or tracker blockers for this page.' : ''));
   } finally { $('go').disabled = false; }
 }
 
@@ -530,6 +690,18 @@ for (const id of ['bEntity', 'bBucket', 'bMetric', 'bTop']) $(id).onchange = () 
 // ---------- similar artists ----------
 let simFor = null; // runId the panel was built for
 const simCache = new Map();
+let lfmProBlocked = false;
+// Deezer's related artists, used when Last.fm can't be asked (ListenBrainz mode, or no Pro key).
+async function similarDeezer(name) {
+  await dzGate();
+  const s = await jsonp('https://api.deezer.com/search/artist?limit=5&q=' + encodeURIComponent(name));
+  const hit = ((s && s.data) || []).find(a => norm(a.name) === norm(name)) || ((s && s.data) || [])[0];
+  if (!hit) return [];
+  await dzGate();
+  const r = await jsonp(`https://api.deezer.com/artist/${hit.id}/related?limit=40`);
+  const list = (r && r.data) || [];
+  return list.map((a, i) => ({ name: a.name, match: 1 - i / (list.length + 1), url: 'https://www.last.fm/music/' + encodeURIComponent(a.name) }));
+}
 async function loadSimilar() {
   if (simFor === runId) return; // build once per run, not on every refresh
   const mine = simFor = runId;
@@ -543,10 +715,15 @@ async function loadSimilar() {
   await pool(top, 4, async src => {
     const k = src.name.toLowerCase();
     if (!simCache.has(k)) {
-      try {
-        const j = await call({ method: 'artist.getSimilar', artist: src.name, limit: 40, autocorrect: 1 }, 3);
-        simCache.set(k, arr(j && j.similarartists && j.similarartists.artist).map(a => ({ name: a.name, match: +a.match || 0, url: a.url })));
-      } catch { simCache.set(k, []); }
+      let list = null;
+      if (S.source === 'lastfm' && !lfmProBlocked) {
+        try {
+          const j = await call({ method: 'artist.getSimilar', artist: src.name, limit: 40, autocorrect: 1 }, 3);
+          list = arr(j && j.similarartists && j.similarartists.artist).map(a => ({ name: a.name, match: +a.match || 0, url: a.url }));
+        } catch (e) { if (e.code === 33) lfmProBlocked = true; }
+      }
+      if (!list) { try { list = await similarDeezer(src.name); } catch { list = []; } }
+      simCache.set(k, list);
     }
     const w = src.sec / topSec;
     for (const a of simCache.get(k)) {
@@ -570,7 +747,7 @@ async function loadSimilar() {
 function renderNotes() {
   const pct = (100 * S.estimated / S.scrobbles.length).toFixed(1);
   $('notes').innerHTML = S.lookup
-    ? `Each scrobble counts as one full play of the track, using its length from Last.fm's <code>track.getInfo</code>. Lengths are cached in this browser, so re-runs are fast. ${fmtInt(S.estimated)} scrobbles (${pct}%) ${S.pending ? `have no length yet (${fmtInt(S.pending)} still being looked up) and are` : 'had no length on Last.fm and were'} counted at the average known length for this period (${Math.floor(S.avgSec / 60)}:${pad(Math.round(S.avgSec % 60))}); these are marked * in the Avg len column. Skips and partial plays can't be detected from scrobble data, so totals are an upper-bound estimate of real listening. <button id="clearCache" style="width:auto;padding:2px 8px;font-size:12px">Clear length cache (${Object.keys(durCache).length.toLocaleString()} tracks)</button>`
+    ? `Each scrobble counts as one full play of the track, using its length from ${S.source === 'lb' ? 'ListenBrainz where the listen includes one, otherwise from ' : ''}Deezer, MusicBrainz or iTunes (matched on artist and title). Lengths are cached in this browser, so re-runs are fast. ${fmtInt(S.estimated)} scrobbles (${pct}%) ${S.pending ? `have no length yet (${fmtInt(S.pending)} still being looked up) and are` : 'weren\'t found on any of them and were'} counted at the average known length for this period (${Math.floor(S.avgSec / 60)}:${pad(Math.round(S.avgSec % 60))}); these are marked * in the Avg len column. Skips and partial plays can't be detected from scrobble data, so totals are an upper-bound estimate of real listening. <button id="clearCache" style="width:auto;padding:2px 8px;font-size:12px">Clear length cache (${Object.keys(durCache).length.toLocaleString()} tracks)</button>`
     : `Track-length lookup was off, so every scrobble counts as ${Math.round(S.avgSec)} seconds.`;
   const cc = $('clearCache'); if (cc) cc.onclick = () => { durCache = {}; localStorage.removeItem(LS.dur); renderNotes(); };
 }
